@@ -213,6 +213,13 @@ def active_count(db):
 def run(cfg, login, out, cats, ops, key, web, stop=None):
     refs = references(b.Brain(b.BrainSession(login)), out)
     db = b.Ledger(out)
+    try:
+        return _schedule(cfg, login, out, cats, ops, key, web, stop, refs, db)
+    finally:
+        db.db.close()
+
+
+def _schedule(cfg, login, out, cats, ops, key, web, stop, refs, db):
     db.db.execute("PRAGMA journal_mode=WAL")
     db.db.execute("CREATE TABLE IF NOT EXISTS alerted(key TEXT PRIMARY KEY)")
     marks = Counter()
@@ -228,6 +235,12 @@ def run(cfg, login, out, cats, ops, key, web, stop=None):
 
     def worker(role):
         local = b.Ledger(out)
+        try:
+            work_loop(role, local)
+        finally:
+            local.db.close()
+
+    def work_loop(role, local):
         brain = b.Brain(b.BrainSession(login))
         while not stop.is_set():
             held = None
