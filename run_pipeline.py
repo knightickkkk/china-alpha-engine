@@ -20,17 +20,27 @@ from portfolio import comparison, references
 from research import API_PREFIXES, Claude, enqueue, researcher
 
 REQUIRED = set(
-    "LOW_SHARPE LOW_FITNESS LOW_TURNOVER HIGH_TURNOVER CONCENTRATED_WEIGHT LOW_SUB_UNIVERSE_SHARPE SELF_CORRELATION PROD_CORRELATION REGULAR_SUBMISSION".split()
+    "LOW_RETURNS LOW_ROBUST_UNIVERSE_RETURNS LOW_ROBUST_UNIVERSE_SHARPE.WITH_RATIO DATA_DIVERSITY LOW_SHARPE LOW_FITNESS LOW_TURNOVER HIGH_TURNOVER CONCENTRATED_WEIGHT LOW_SUB_UNIVERSE_SHARPE SELF_CORRELATION PROD_CORRELATION REGULAR_SUBMISSION".split()
 )
 
 
-def classify(saved, checks):
+HORIZONS = {"LOW_2Y_SHARPE", "IS_LADDER_SHARPE"}
+
+
+def classify(saved, checks, delay=1):
     if any(c.get("result") == "FAIL" for c in saved + checks):
         return "REPAIR"
     passed = {c.get("name") for c in checks if c.get("result") == "PASS"}
     if (
         not saved
         or not REQUIRED <= passed
+        or not HORIZONS & passed
+        or (delay == 0 and "D0_SUBMISSION" not in passed)
+        or any(
+            c.get("name") in REQUIRED | HORIZONS | {"D0_SUBMISSION"}
+            and c.get("result") != "PASS"
+            for c in checks
+        )
         or not {c.get("name") for c in saved} <= {c.get("name") for c in checks}
     ):
         return "PENDING"
@@ -79,7 +89,7 @@ def check(brain, db, row, out, refs=()):
         if any(c.get("result") == "FAIL" for c in saved)
         else (brain.read(path + "/check").get("is") or {}).get("checks") or []
     )
-    status = classify(saved, row["checks"])
+    status = classify(saved, row["checks"], row["payload"]["settings"]["delay"])
     row.update(
         status=status,
         state="Pending checks" if status == "PENDING" else "Checked",
@@ -88,6 +98,24 @@ def check(brain, db, row, out, refs=()):
     enrich(brain, row, path, out, refs)
     db.save(row)
     print(row["alpha"], status, flush=True)
+
+
+def revalidate(db):
+    """Recheck previously accepted rows before enabling notifications."""
+    for (raw,) in db.db.execute(
+        "SELECT record FROM runs WHERE json_extract(record,'$.status')='READY'"
+    ).fetchall():
+        row = json.loads(raw)
+        if (
+            classify(
+                row.get("saved_checks") or [],
+                row.get("checks") or [],
+                row["payload"]["settings"]["delay"],
+            )
+            != "READY"
+        ):
+            row.update(status="PENDING", state="Pending checks", poll_after=0)
+            db.save(row)
 
 
 def alerts(db, cfg):
@@ -222,6 +250,7 @@ def run(cfg, login, out, cats, ops, key, web, stop=None):
 def _schedule(cfg, login, out, cats, ops, key, web, stop, refs, db):
     db.db.execute("PRAGMA journal_mode=WAL")
     db.db.execute("CREATE TABLE IF NOT EXISTS alerted(key TEXT PRIMARY KEY)")
+    revalidate(db)
     marks = Counter()
     for (data,) in db.db.execute("SELECT record FROM runs"):
         row = json.loads(data)
