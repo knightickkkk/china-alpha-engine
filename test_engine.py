@@ -513,3 +513,51 @@ class RelayTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 b.relay_server(self.cfg, Mock())
             cli.assert_not_called()
+
+
+class CredentialTests(unittest.TestCase):
+    def setUp(self):
+        from run_pipeline import resolve_key
+
+        self.resolve = resolve_key
+        self.vault = Mock()
+        self.key = "sk-ant-usr-test"
+        self.vault.get_password.return_value = None
+        self.addCleanup(patch.stopall)
+        patch.dict("os.environ", {"ANTHROPIC_API_KEY": ""}).start()
+        patch("run_pipeline.windows_vault", return_value=self.vault).start()
+        self.prompt = patch(
+            "run_pipeline.getpass.getpass", return_value=self.key
+        ).start()
+        self.verify = patch("run_pipeline.Claude").start()
+
+    def test_save_once(self):
+        self.vault.get_password.side_effect = [None, self.key, self.key]
+        self.resolve("models")
+        self.assertEqual(self.resolve("run"), self.key)
+        self.prompt.assert_called_once()
+        self.verify.assert_called_once_with(self.key)
+        self.vault.set_password.assert_called_once()
+
+    def test_direct_launch(self):
+        self.vault.get_password.side_effect = [None, self.key]
+        self.assertEqual(self.resolve("run"), self.key)
+        self.vault.set_password.assert_called_once()
+
+    def test_rejected_replacement(self):
+        self.verify.side_effect = RuntimeError("Anthropic HTTP 401")
+        with self.assertRaises(SystemExit):
+            self.resolve("set-key")
+        self.vault.set_password.assert_not_called()
+
+    def test_remove(self):
+        self.vault.get_password.return_value = self.key
+        self.resolve("forget-key")
+        self.vault.delete_password.assert_called_once()
+        self.prompt.assert_not_called()
+
+    def test_env(self):
+        with patch.dict("os.environ", {"ANTHROPIC_API_KEY": self.key}):
+            self.assertEqual(self.resolve("run"), self.key)
+        self.prompt.assert_not_called()
+        self.vault.set_password.assert_not_called()
