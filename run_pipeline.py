@@ -397,27 +397,93 @@ def _schedule(cfg, login, out, cats, ops, key, web, stop, refs, db):
     export(db, out)
 
 
+VAULT_ID = ("ChinaAlphaEngine.Anthropic", "anthropic")
+
+
+def windows_vault():
+    from keyring.backends.Windows import WinVaultKeyring
+
+    return WinVaultKeyring()
+
+
+def resolve_key(mode):
+    if mode not in ("run", "models", "set-key", "forget-key"):
+        return None
+    env = os.getenv("ANTHROPIC_API_KEY", "").strip()
+    vault = None
+    saved = None
+    try:
+        vault = windows_vault()
+        saved = vault.get_password(*VAULT_ID)
+    except Exception:
+        vault = None
+        if mode in ("set-key", "forget-key"):
+            raise SystemExit("Windows Credential Manager unavailable.") from None
+        print("Credential Manager unavailable. Using session-only credentials.")
+    if mode == "forget-key":
+        if saved:
+            vault.delete_password(*VAULT_ID)
+        print(
+            "No Claude key stored by this runner. Environment variables are unchanged."
+        )
+        return None
+    key = None if mode == "set-key" else env or saved
+    typed = not key
+    if typed:
+        key = getpass.getpass(
+            "Anthropic API key (hidden, saved after verification): "
+        ).strip()
+    if not key:
+        if mode == "run":
+            print("Reserve only.")
+            return None
+        raise SystemExit("No key entered. Saved credentials unchanged.")
+    if not key.startswith(API_PREFIXES):
+        raise SystemExit(
+            "Unrecognized key. No key sent. Use set-key to replace a stored key."
+        )
+    if mode == "models" or typed:
+        try:
+            Claude(key)
+        except Exception as exc:
+            reason = (
+                str(exc)
+                if isinstance(exc, RuntimeError)
+                and str(exc).startswith("Anthropic HTTP ")
+                else type(exc).__name__
+            )
+            raise SystemExit(
+                f"Claude verification failed ({reason}). Saved credentials unchanged."
+            ) from None
+    if typed and vault is not None:
+        try:
+            vault.set_password(*VAULT_ID, key)
+            if vault.get_password(*VAULT_ID) != key:
+                raise RuntimeError
+        except Exception:
+            if mode != "run":
+                raise SystemExit(
+                    "Could not confirm key storage in Credential Manager."
+                ) from None
+            print("Could not confirm key storage. Continuing this session.")
+        else:
+            print("Claude key saved in Windows Credential Manager.")
+            if env:
+                print("ANTHROPIC_API_KEY still overrides this key.")
+    return key
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--home", type=Path, default=Path.home() / "Downloads")
     p.add_argument("--no-web", action="store_true")
-    p.add_argument("mode", choices=["phone", "models", "catalog", "run"])
+    p.add_argument(
+        "mode", choices=["phone", "models", "catalog", "run", "set-key", "forget-key"]
+    )
     args = p.parse_args()
-    key = None
-    if args.mode in ("models", "run"):
-        key = (
-            os.getenv("ANTHROPIC_API_KEY")
-            or getpass.getpass(
-                "Anthropic Console API key (hidden, Enter for reserve only): "
-            ).strip()
-        )
-        if args.mode == "models":
-            Claude(key)
-            return
-        if key and not key.startswith(API_PREFIXES):
-            raise SystemExit(
-                "Unrecognized key. No key sent. Use an Anthropic Console API key."
-            )
+    key = resolve_key(args.mode)
+    if args.mode in ("models", "set-key", "forget-key"):
+        return
     cfg = json.loads(
         (args.home / "alpha_v5_config.json").read_text(encoding="utf-8-sig")
     )
