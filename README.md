@@ -48,3 +48,13 @@ If an Anthropic HTTP error appears, check key permissions, credits and model IDs
 ## Verification
 
 Run `python -m unittest` with dependencies installed. The tests use a fake service, including a threaded eight-slot scheduling test. They do not use account credentials or send notifications. Live coverage, throughput, costs, account access and alpha quality depend on your environment.
+
+## China review and eligibility update
+
+Stop the runner before upgrading. Replace the source files together and restart with the same Downloads folder. No new dependencies or database reset are needed.
+
+- Review batches share a universe and delay. One and two failed tests get priority. A second malformed response postpones the batch, letting other results move ahead. Missing reviews and invalid or duplicate repairs also stay eligible after a 5 to 60 minute cooldown.
+- A REPAIR decision and a new linked child are committed in one SQLite transaction. Older repairs with no remaining viable child reopen automatically. Explicit DISCARD and KEEP decisions remain intact.
+- Claude receives up to eight same-scope examples from the entire reviewed history, ranked by shared fields, datasets and failed tests. This is automatic local retrieval using research.search_memory. No external memory service is required.
+- Expressions use required positional inputs and named optional settings. Operators without a readable signature or a supported fallback are skipped. Arity validation cannot guarantee type compatibility or BRAIN acceptance.
+- READY additionally requires returns, robust universe Sharpe and returns, data diversity, D0 submission for delay zero, and a passing two-year or ladder Sharpe check. These requirements reflect the observed CHN workbook. If BRAIN changes the check names, incomplete evidence leaves the result pending. Startup rechecks previously READY records missing required evidence before sending alerts.
