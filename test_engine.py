@@ -263,3 +263,11 @@ class Tests(unittest.TestCase):
         self.assertTrue(full.is_set())
         self.assertEqual(len(launched), 9)
         self.assertEqual(launched[8], "rank(x0)")
+
+    def test_user_api_key(self):
+        with patch.object(Claude, "request", return_value={"data": [{"id": "claude-sonnet-test"}]}) as req:
+            client = Claude("sk-ant-usr-test")
+            self.assertEqual(client.headers["x-api-key"], "sk-ant-usr-test")
+            req.assert_called_once_with("models?limit=100")
+            with self.assertRaises(ValueError):
+                Claude("sk-ant-oat-test")
