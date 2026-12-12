@@ -157,26 +157,97 @@ class Claude:
         return "\n".join(x["text"] for x in response["content"] if x["type"] == "text")
 
 
-def enqueue(db, row):
-    with db.db:
-        cur = db.db.execute(
-            "INSERT OR IGNORE INTO runs VALUES (?,?)", (row["key"], json.dumps(row))
-        )
-        if row["lane"] == "claude":
-            db.db.execute(
-                "INSERT OR IGNORE INTO qip_requests VALUES (?)", (row["key"],)
-            )
+def _insert(db, row):
+    cur = db.db.execute(
+        "INSERT OR IGNORE INTO runs VALUES (?,?)", (row["key"], json.dumps(row))
+    )
+    if row["lane"] == "claude":
+        db.db.execute("INSERT OR IGNORE INTO qip_requests VALUES (?)", (row["key"],))
     return cur.rowcount
 
 
-def feedback(db):
-    sql = """SELECT record FROM runs WHERE json_extract(record,'$.state') IN ('Checked','Rejected')
-      AND json_extract(record,'$.decision') IS NULL ORDER BY
-      CASE WHEN json_extract(record,'$.status')='REPAIR' AND json_array_length(record,'$.checks')>0
-      THEN (SELECT count(*) FROM json_each(record,'$.checks') WHERE json_extract(value,'$.result')='FAIL')
-      ELSE 99 END <= 2 DESC, CASE json_extract(record,'$.lane')
-      WHEN 'claude' THEN 0 ELSE 1 END, rowid LIMIT 8"""
-    return [json.loads(r[0]) for r in db.db.execute(sql)]
+def enqueue(db, row):
+    with db.db:
+        return _insert(db, row)
+
+
+def feedback(db, tags=None):
+    scopes = list(tags) if tags is not None else None
+    sql = """WITH eligible AS (
+      SELECT record,rowid AS seq,json_extract(record,'$.tag') AS scope,
+        CASE WHEN json_array_length(record,'$.checks')>0 THEN
+          (SELECT count(*) FROM json_each(record,'$.checks') WHERE json_extract(value,'$.result')='FAIL')
+        ELSE 99 END AS fails,
+        json_extract(record,'$.lane')='claude' AS priority
+      FROM runs WHERE json_extract(record,'$.state') IN ('Checked','Rejected')
+      AND json_extract(record,'$.decision') IS NULL
+      AND coalesce(json_extract(record,'$.review_after'),0)<=?
+      AND (? IS NULL OR json_extract(record,'$.tag') IN (SELECT value FROM json_each(?)))
+    ), ranked AS (
+      SELECT *,row_number() OVER (ORDER BY CASE WHEN fails IN (1,2) THEN fails ELSE 3 END,
+        priority DESC,seq) AS pos FROM eligible
+    ) SELECT record FROM ranked WHERE scope=(SELECT scope FROM ranked WHERE pos=1) ORDER BY pos LIMIT 8"""
+    arg = json.dumps(scopes) if scopes is not None else None
+    return [json.loads(x[0]) for x in db.db.execute(sql, (time.time(), arg, arg))]
+
+
+def search_memory(db, tag, fields=(), datasets=(), failures=(), limit=8):
+    """Rank the full scope history, including old discarded experiments."""
+    sql = """WITH prior AS (
+      SELECT record,rowid AS seq,
+      6*(SELECT count(*) FROM json_each(record,'$.fields') WHERE value IN (SELECT value FROM json_each(?)))+
+      3*(SELECT count(*) FROM json_each(record,'$.datasets') WHERE value IN (SELECT value FROM json_each(?)))+
+      (SELECT count(*) FROM json_each(record,'$.checks') WHERE json_extract(value,'$.result')='FAIL'
+          AND json_extract(value,'$.name') IN (SELECT value FROM json_each(?))) AS score
+      FROM runs WHERE json_extract(record,'$.tag')=? AND json_extract(record,'$.decision') IS NOT NULL)
+      SELECT record FROM prior ORDER BY score DESC,seq DESC LIMIT ?"""
+    params = tuple(
+        json.dumps(sorted(set(group))) for group in (fields, datasets, failures)
+    ) + (tag, limit)
+    result = []
+    for (raw,) in db.db.execute(sql, params):
+        r = compact(json.loads(raw))
+        r.pop("yearly", None)
+        r["checks"] = [x for x in r.get("checks", []) if x.get("result") == "FAIL"]
+        result.append(r)
+    return result
+
+
+def postpone(row):
+    row.pop("decision", None)
+    attempts = row.get("review_attempts", 0) + 1
+    row.update(
+        review_attempts=attempts,
+        review_after=time.time() + min(3600, 300 * 2 ** min(4, attempts - 1)),
+    )
+
+
+def recover_repairs(db):
+    """Reopen older orphan repairs and parents whose only children were rejected."""
+    with db.db:
+        children = {}
+        for (
+            parent,
+            state,
+        ) in db.db.execute("""SELECT json_extract(record,'$.parent'),json_extract(record,'$.state')
+            FROM runs WHERE coalesce(json_extract(record,'$.parent'),'')!=''"""):
+            if isinstance(parent, str):
+                children.setdefault(parent[:16], set()).add(state)
+        for (
+            key,
+            raw,
+        ) in db.db.execute("""SELECT key,record FROM runs WHERE json_extract(record,'$.decision')='REPAIR'
+            AND json_extract(record,'$.status')!='READY'""").fetchall():
+            if children.get(key[:16], set()) - {"Rejected"}:
+                continue
+            row = json.loads(raw)
+            if "repair_child" in row:
+                postpone(row)
+            else:
+                row.pop("decision", None)
+            db.db.execute(
+                "UPDATE runs SET record=? WHERE key=?", (json.dumps(row), key)
+            )
 
 
 def compact(r):
@@ -201,12 +272,19 @@ def compact(r):
 
 
 def research_round(client, db, sampler, ops, brief):
-    rows = feedback(db)
-    tag = (
-        rows[0]["tag"]
-        if rows and rows[0]["tag"] in sampler.cats and random.random() < 0.75
-        else sampler.pick()[0]
-    )
+    recover_repairs(db)
+    rows = feedback(db, sampler.cats)
+    try:
+        return _batch(client, db, sampler, ops, brief, rows)
+    except ReplyError:
+        for row in rows:
+            postpone(row)
+            db.save(row)
+        raise
+
+
+def _batch(client, db, sampler, ops, brief, rows):
+    tag = rows[0]["tag"] if rows else sampler.pick()[0]
     cat = sampler.cats[tag]
     names = {sampler.pick(tag)[1] for _ in range(40)}
     names.update(n for r in rows for n in r["fields"] if n in cat["fields"])
@@ -220,17 +298,25 @@ def research_round(client, db, sampler, ops, brief):
         }
         for n in names
     }
-    past = [
-        compact(json.loads(x[0]))
-        for x in db.db.execute("""SELECT record FROM runs WHERE
-        json_extract(record,'$.decision') IS NOT NULL ORDER BY rowid DESC LIMIT 5""")
-    ]
+    past = search_memory(
+        db,
+        tag,
+        [n for r in rows for n in r["fields"]] or names,
+        [n for r in rows for n in r["datasets"]]
+        or [f["source"] for f in fields.values()],
+        [
+            x["name"]
+            for r in rows
+            for x in r.get("checks", [])
+            if x.get("result") == "FAIL" and "name" in x
+        ],
+    )
     prompt = """Act as generator, critic and repair researcher. Review every result, including rejection notes.
 Choose REPAIR, DISCARD or KEEP independently. Prioritize zero failed checks, low turnover, stable yearly performance,
 low correlation and diversity for regular submissions and China competition. Prefer high weights without neglecting novelty.
 Keep each reason below 30 words and descriptions below 70 words. Repair one- or two-fail results first. Propose 4 simple original expressions in the target scope.
 Only use listed operators and fields. Reduce vectors, respect event and group types. One Python-compatible expression,
-no assignments. A repair must identify its parent and explain the changed parameter. Don't assume reversing works.
+no assignments. Use named optional arguments, e.g. to_nan(x, value=-1). Every REPAIR needs a novel proposal with the exact 16-character result id in parent. Use empty parent for independent ideas. A repair must identify its parent and explain the changed parameter. Don't assume reversing works.
 Return ONLY JSON {"reviews":[{"id":"result id","action":"REPAIR","reason":"brief evidence"}],
 "ideas":[{"expression":"...","parent":"id or empty","description":"Idea ... Data ... Operators ... Change and rationale ...",
 "decay":10,"neutralization":"INDUSTRY","truncation":0.06,"maxTrade":"OFF"}]}.
@@ -274,24 +360,42 @@ Return ONLY JSON {"reviews":[{"id":"result id","action":"REPAIR","reason":"brief
             prompt += (
                 "\nReturn a compact batch with only two ideas. Copy result ids exactly."
             )
-    for row in rows:
-        review = reviews.get(row["key"][:16])
-        if review:
-            row.update(
-                decision=review["action"], reason=str(review.get("reason", ""))[:1500]
-            )
-            if row["status"] != "READY":
-                row["status"] = (
-                    "DISCARDED" if row["decision"] == "DISCARD" else "REPAIR"
-                )
-            db.save(row)
-    added = 0
+    prepared = []
     for idea in ideas[:8]:
+        parent = idea.get("parent", "")
+        if not isinstance(parent, str) or (parent and parent not in expected):
+            continue
         try:
-            row = candidate(tag, idea, sampler.cats, ops, "claude")
+            child = candidate(tag, idea, sampler.cats, ops, "claude")
         except (ValueError, TypeError, KeyError, SyntaxError, AttributeError):
             continue
-        added += enqueue(db, row)
+        prepared.append(child)
+    added = 0
+    linked = {}
+    with db.db:
+        for child in prepared:
+            if _insert(db, child):
+                added += 1
+                linked[child["parent"]] = child["key"]
+        for row in rows:
+            rid = row["key"][:16]
+            review = reviews.get(rid)
+            if not review or (review["action"] == "REPAIR" and rid not in linked):
+                postpone(row)
+            else:
+                row.update(
+                    decision=review["action"],
+                    reason=str(review.get("reason", ""))[:1500],
+                )
+                if review["action"] == "REPAIR":
+                    row["repair_child"] = linked[rid]
+                if row["status"] != "READY":
+                    row["status"] = (
+                        "DISCARDED" if row["decision"] == "DISCARD" else "REPAIR"
+                    )
+            db.db.execute(
+                "UPDATE runs SET record=? WHERE key=?", (json.dumps(row), row["key"])
+            )
     print(
         "Claude priority ideas",
         added,
