@@ -1,1 +1,50 @@
-# china-alpha-engine
+# China Alpha Engine
+
+A Windows runner for CHN equity research on WorldQuant BRAIN. Simulations and checks only. Submission stays manual. This is an independent Claude implementation of the [QIP](https://github.com/Gunin-Midha/QIP/tree/c1b6df740c186f343988c281991cf89e3d71355a/alpha_research) research loop, using scheduling, recovery, login and phone relay code adapted from [ASI Alpha Engine](https://github.com/knightickkkk/asi-alpha-engine/tree/9f885c6c1cd61029a7ee72573e6ff9cd3c762ae8).
+
+## Windows quick start
+
+Use Python 3.11 or newer. Keep the existing Downloads folder, alpha_v5_config.json, Windows keyring and ntfy subscription. Stop the previous runner with Ctrl+C and wait for shutdown before using the shared account or phone relay. Leave Tailscale running on both devices. In PowerShell run
+
+```powershell
+Set-Location "$HOME\Downloads"
+Invoke-WebRequest "https://github.com/knightickkkk/china-alpha-engine/archive/refs/heads/main.zip" -OutFile china-alpha-engine.zip
+Expand-Archive .\china-alpha-engine.zip -DestinationPath . -Force
+Set-Location .\china-alpha-engine-main
+powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1
+.\start.cmd models
+.\start.cmd phone
+.\start.cmd run
+```
+
+Setup installs dependencies into a local virtual environment and runs offline tests. Stop if setup fails. The models check lists available Claude models without generating text. Enter a direct Anthropic Console API key in the hidden prompt, or use ANTHROPIC_API_KEY in the process environment. This does not use Claude Pro subscription credentials. The key is requested again at launch unless set in the environment. Enter with no key intentionally runs reserve only. The phone check sends a test alert. In free mode tap it within 90 seconds.
+
+For subsequent launches use only
+
+```powershell
+Set-Location "$HOME\Downloads\china-alpha-engine-main"
+.\start.cmd run
+```
+
+Use `.\start.cmd catalog` to refresh metadata without simulations. Use `.\start.cmd run --no-web` to disable Anthropic web search. Set `--home D:\myfolder` to change the configuration and results parent. No ASI results are imported. Stop with Ctrl+C. In-flight HTTP requests and polling may take time to finish. Use a single runner per account.
+
+## What runs
+
+- BRAIN supplies CHN scopes and operators at startup. Per-dataset downloads collect field types and descriptions. Complete scope caches last 24 hours. Incomplete downloads are logged and retried on the next launch. The runner needs at least one usable scope.
+- The reserve uses level, change, dispersion and relative-history variants on matrix or vector data. Claude can additionally see sampled group and event fields. Some syntax, field combinations and argument types can only be validated by BRAIN. Samplers alternate between underexplored datasets and weighted draws. Full coverage is a goal, not a guarantee.
+- Weight = dataset multiplier times region-delay multiplier. Missing metadata defaults to 1. Optional numeric overrides in Downloads/results_china/multipliers.json look like `{"CHN-D0":1.0,"CHN-D1":1.0,"model175":1.0}`. Replace example values with current platform values.
+- The scheduler targets eight concurrent simulations. Claude candidates get the next available launch. The reserve fills idle capacity even during model outages. Rate limits can reduce concurrency. Confirmed simulation locations survive restarts. Unconfirmed launches are held for manual reconciliation, never automatically reposted. They reserve capacity for 30 minutes.
+- Opus researches public sources and reviews strategy hourly. Sonnet proposes and critiques batches, reviews up to eight results at once, and chooses KEEP, DISCARD or REPAIR. If only one family is available it serves both roles. Override discovered IDs with CHN_OPUS and CHN_SONNET. Model and search calls are billable and continuous with no spending cap. A successful models check does not verify credits or web search access.
+- With Claude enabled, selected field metadata, expressions, descriptions, BRAIN results, checks, yearly data and PnL summaries go to Anthropic. Public web research runs separately with a generic prompt. Check your data permissions before use. Credentials, raw daily series and local files are not part of prompts.
+- Only REGULAR payloads are generated. A saved failure blocks readiness. Otherwise the runner requests /check and requires core passes including self correlation, production correlation and regular submission. Any additional failed, missing or pending checks block READY. Informational warnings can remain. Results with unresolved tests are checked again after three minutes. READY is a local filter, not an assurance of platform acceptance. Verify on BRAIN before submitting.
+- Competition analysis follows the December 7, 2026 through January 3, 2027 window in QIP's draft. At startup it looks for active regular CHN submissions in that window. For a precise comparison set, put one qualifying alpha ID per line in results_china/competition_ids.txt and restart. Where daily PnL overlaps for 60 observations or more, Claude receives maximum absolute correlation and equal-risk gross Sharpe estimates before and after addition. This does not reproduce the official after-cost ranking or verify competition eligibility.
+
+## Output and troubleshooting
+
+Downloads/results_china contains china_research.db, field and operator snapshots, daily series when available, director.txt when research succeeds, and alpha_results_china.xlsx. The workbook separates READY, PENDING, REPAIR, DISCARDED and Unconfirmed. It includes settings, formulas, draft descriptions, metrics, tests and decisions. Close Excel for replacement during exports. The database remains authoritative. Keep this folder private.
+
+If an Anthropic HTTP error appears, check key permissions, credits and model IDs. The reserve continues independently. During a BRAIN login challenge, use the original Tailscale link workflow. Free ntfy alerts omit alpha details. When checks stay pending, inspect the Tests column before relying on any candidate. No descriptions or submissions are written back to the platform.
+
+## Verification
+
+Run `python -m unittest` with dependencies installed. The tests use a fake service, including a threaded eight-slot scheduling test. They do not use account credentials or send notifications. Live coverage, throughput, costs, account access and alpha quality depend on your environment.
