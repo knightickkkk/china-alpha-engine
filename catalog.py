@@ -4,6 +4,7 @@ import ast
 import json
 import math
 import random
+import time
 from collections import Counter
 
 from brain import DEFAULT_CONFIG, Rejected, fingerprint
@@ -50,7 +51,7 @@ def save_json(path, obj):
     tmp.replace(path)
 
 
-def discover(client, out, weights):
+def discover(client, out, weights, refresh=False):
     scopes = options(client.read("/simulations", method="OPTIONS"))
     operators = client.read("/operators")
     if isinstance(operators, dict):
@@ -64,13 +65,32 @@ def discover(client, out, weights):
         scope = dict(instrumentType="EQUITY", region="CHN", delay=d, universe=u)
         tag = f"{u}-D{d}"
         fields = {}
+        cache = out / f"fields-{tag}.json"
+        if (
+            not refresh
+            and cache.exists()
+            and time.time() - cache.stat().st_mtime < 86400
+        ):
+            prior = json.loads(cache.read_text(encoding="utf8"))
+            if (
+                prior.get("complete")
+                and prior.get("weights") == weights
+                and prior["scope"] == scope
+            ):
+                prior["neuts"] = neuts
+                catalogs[tag] = prior
+                print(tag, "cached fields", len(prior["fields"]), flush=True)
+                continue
+        complete = True
         try:
             datasets = list(pages(client, "/data-sets", scope))
         except (RuntimeError, Rejected) as exc:
             print(tag, exc)
             continue
         save_json(out / f"datasets-{tag}.json", datasets)
-        for dataset in datasets:
+        for idx, dataset in enumerate(datasets):
+            if idx % 10 == 0:
+                print(tag, "dataset", idx + 1, "of", len(datasets), flush=True)
             ds = dataset["id"]
             try:
                 for f in pages(client, "/data-fields", {**scope, "dataset.id": ds}):
@@ -83,11 +103,18 @@ def discover(client, out, weights):
                         )
                     )
                     fields[f["id"]] = f
-            except (Rejected, RuntimeError, ValueError) as exc:
+            except (Rejected, RuntimeError, ValueError, TypeError) as exc:
+                complete = False
                 print("Incomplete dataset", tag, ds, str(exc)[:120], flush=True)
         print(tag, len(fields), "fields", len(datasets), "datasets", flush=True)
         if fields:
-            catalogs[tag] = dict(scope=scope, neuts=neuts, fields=fields)
+            catalogs[tag] = dict(
+                scope=scope,
+                neuts=neuts,
+                fields=fields,
+                complete=complete,
+                weights=weights,
+            )
             save_json(out / f"fields-{tag}.json", catalogs[tag])
     if not catalogs:
         raise ValueError("No verified CHN fields. Check BRAIN access.")
