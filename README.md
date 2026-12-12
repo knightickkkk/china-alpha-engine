@@ -17,7 +17,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1
 .\start.cmd run
 ```
 
-Setup installs dependencies into a local virtual environment and runs offline tests. Stop if setup fails. The models check lists available Claude models without generating text. Enter a direct Anthropic Console API key in the hidden prompt, or use ANTHROPIC_API_KEY in the process environment. This does not use Claude Pro subscription credentials. The key is requested again at launch unless set in the environment. Enter with no key intentionally runs reserve only. The phone check sends a test alert. In free mode tap it within 90 seconds.
+Setup installs dependencies into a local virtual environment and runs offline tests. Stop if setup fails. The models check lists available Claude models without generating text. Enter a direct Anthropic Console API key in the hidden prompt, or use ANTHROPIC_API_KEY in the process environment. This does not use Claude Pro subscription credentials. On Windows, models and run verify a newly entered key and save it in Windows Credential Manager for the current user. Subsequent launches load it automatically. ANTHROPIC_API_KEY overrides the stored key and is never copied automatically. Use `.\start.cmd set-key` to replace the saved key or `.\start.cmd forget-key` to remove it. Neither command changes environment variables. At the run prompt, Enter with no key runs reserve only. The phone check sends a test alert. In free mode tap it within 90 seconds.
 
 For subsequent launches use only
 
