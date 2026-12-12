@@ -220,6 +220,7 @@ class Tests(unittest.TestCase):
             release.set()
 
         import sqlite3
+
         connections = []
         connect = sqlite3.connect
 
@@ -265,9 +266,56 @@ class Tests(unittest.TestCase):
         self.assertEqual(launched[8], "rank(x0)")
 
     def test_user_api_key(self):
-        with patch.object(Claude, "request", return_value={"data": [{"id": "claude-sonnet-test"}]}) as req:
+        with patch.object(
+            Claude, "request", return_value={"data": [{"id": "claude-sonnet-test"}]}
+        ) as req:
             client = Claude("sk-ant-usr-test")
             self.assertEqual(client.headers["x-api-key"], "sk-ant-usr-test")
             req.assert_called_once_with("models?limit=100")
             with self.assertRaises(ValueError):
                 Claude("sk-ant-oat-test")
+
+
+class RelayTests(unittest.TestCase):
+    cfg = {"relay_host": "100.64.1.1", "relay_phone": "100.64.1.2"}
+
+    def test_rebind_link(self):
+        server = Mock()
+        server.server_address = ("100.64.1.3", 8765)
+        from contextlib import nullcontext
+
+        state = {"BackendState": "Running", "Self": {"TailscaleIPs": ["100.64.1.3"]}}
+        with (
+            patch.object(
+                b,
+                "ThreadingHTTPServer",
+                side_effect=[OSError(10049, "bind"), nullcontext(server)],
+            ) as bind,
+            patch.object(b.subprocess, "check_output", return_value=json.dumps(state)),
+        ):
+            with b.phone_relay(self.cfg) as (link, _):
+                self.assertTrue(link.startswith("http://100.64.1.3:8765/"))
+                self.assertEqual(bind.call_args.args[0], server.server_address)
+        self.assertEqual(self.cfg["relay_host"], "100.64.1.1")
+
+    def test_offline(self):
+        with (
+            patch.object(
+                b, "ThreadingHTTPServer", side_effect=OSError(10049, "bind")
+            ) as bind,
+            patch.object(
+                b.subprocess, "check_output", return_value='{"BackendState":"Stopped"}'
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "Connect Tailscale"):
+                b.relay_server(self.cfg, Mock())
+            self.assertEqual(bind.call_count, 1)
+
+    def test_busy_port(self):
+        with (
+            patch.object(b, "ThreadingHTTPServer", side_effect=OSError(10048, "busy")),
+            patch.object(b.subprocess, "check_output") as cli,
+        ):
+            with self.assertRaises(OSError):
+                b.relay_server(self.cfg, Mock())
+            cli.assert_not_called()
