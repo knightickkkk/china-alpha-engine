@@ -57,7 +57,10 @@ class Fake:
 
 
 def passes():
-    return [dict(name=k, result="PASS") for k in REQUIRED]
+    return [
+        dict(name=k, result="PASS")
+        for k in REQUIRED | {"LOW_2Y_SHARPE", "D0_SUBMISSION"}
+    ]
 
 
 class Tests(unittest.TestCase):
@@ -160,6 +163,7 @@ class Tests(unittest.TestCase):
                     dict(
                         expression="rank(x0)",
                         description="new",
+                        parent=self.r["key"][:16],
                         neutralization="INDUSTRY",
                     )
                 ],
@@ -222,6 +226,141 @@ class Tests(unittest.TestCase):
         self.r.update(state="Checked", status="REPAIR", checks=[dict(result="FAIL")])
         self.db.save(self.r)
         self.assertEqual(feedback(self.db)[0]["key"], self.r["key"])
+
+    def test_signatures(self):
+        self.ops.update(
+            to_nan="to_nan(x, value=0, reverse=false)",
+            add="add(x,y,filter=false)",
+            ts_zscore="ts_zscore(x,d)",
+        )
+        for x in [
+            "ts_mean(x0)",
+            "rank(x0,x0)",
+            "to_nan(vec_avg(x1), -1)",
+            "rank(x0, foo=2)",
+            "vec_avg(x1,x1)",
+            "rank(x0,rate=1,rate=2)",
+        ]:
+            with self.assertRaises(ValueError):
+                self.idea(x)
+        self.idea("-rank(ts_zscore(to_nan(vec_avg(x1), value=-1), 20))")
+        self.idea("add(x0,x0,x0,filter=true)")
+
+    def test_china_checks(self):
+        for missing in [
+            "LOW_ROBUST_UNIVERSE_SHARPE.WITH_RATIO",
+            "LOW_ROBUST_UNIVERSE_RETURNS",
+            "LOW_RETURNS",
+            "DATA_DIVERSITY",
+            "LOW_2Y_SHARPE",
+            "D0_SUBMISSION",
+        ]:
+            subset = [x for x in passes() if x["name"] != missing]
+            self.assertEqual(classify(subset, subset, 0), "PENDING")
+        d1 = [
+            x for x in passes() if x["name"] not in ("D0_SUBMISSION", "LOW_2Y_SHARPE")
+        ]
+        d1.append(dict(name="IS_LADDER_SHARPE", result="PASS"))
+        self.assertEqual(classify(d1, d1, 1), "READY")
+        self.assertEqual(classify(d1, d1, 0), "PENDING")
+
+    def test_old_ready(self):
+        from run_pipeline import revalidate
+
+        self.r.update(
+            status="READY",
+            state="Checked",
+            alpha="test",
+            saved_checks=passes(),
+            checks=[],
+        )
+        self.db.save(self.r)
+        revalidate(self.db)
+        self.assertEqual(self.db.rows()[self.r["key"]]["state"], "Pending checks")
+
+    def test_rotation(self):
+        from research import ReplyError, feedback
+
+        for i in range(10):
+            a = self.idea(f"ts_mean(x0,{i + 1})")
+            a.update(state="Checked", status="REPAIR")
+            self.db.save(a)
+        before = {r["key"] for r in feedback(self.db)}
+        c = Mock()
+        c.ask.return_value = "partial"
+        with self.assertRaises(ReplyError):
+            research_round(c, self.db, self.s, self.ops, "")
+        after = {r["key"] for r in feedback(self.db)}
+        self.assertEqual(len(after), 2)
+        self.assertFalse(before & after)
+
+    def test_orphan_and_rejection(self):
+        from research import recover_repairs, feedback
+
+        a = self.idea()
+        a.update(state="Checked", decision="REPAIR", status="REPAIR")
+        self.db.save(a)
+        recover_repairs(self.db)
+        self.assertEqual(feedback(self.db)[0]["key"], a["key"])
+        b = self.idea("-rank(x0)")
+        b.update(state="Rejected", parent=a["key"][:16])
+        self.db.save(b)
+        a["repair_child"] = b["key"]
+        self.db.save(a)
+        recover_repairs(self.db)
+        self.assertNotIn("decision", self.db.rows()[a["key"]])
+
+    def test_no_lost_repairs(self):
+        from research import feedback
+
+        for expr in ("rank(x0)", "ts_mean(x0)"):
+            a = self.idea()
+            a.update(status="REPAIR", state="Checked")
+            self.db.save(a)
+            c = Mock()
+            c.ask.return_value = json.dumps(
+                dict(
+                    reviews=[dict(id=a["key"][:16], action="REPAIR")],
+                    ideas=[
+                        dict(
+                            expression=expr,
+                            description="try",
+                            neutralization="INDUSTRY",
+                            parent=a["key"][:16],
+                        )
+                    ],
+                )
+            )
+            self.assertEqual(research_round(c, self.db, self.s, self.ops, ""), 0)
+            self.assertNotIn("decision", self.db.rows()[a["key"]])
+            with patch("research.time.time", return_value=10**10):
+                self.assertEqual(len(feedback(self.db)), 1)
+
+    def test_scope_memory(self):
+        from research import feedback, search_memory
+
+        for i in range(12):
+            row = self.idea(f"ts_mean(x0,{i + 1})")
+            row.update(
+                state="Checked",
+                decision="DISCARD",
+                fields=["special" if not i else "common"],
+            )
+            self.db.save(row)
+        best = search_memory(self.db, "TOP2000U-D1", fields=["special"], limit=1)
+        self.assertEqual(best[0]["payload"]["regular"], "ts_mean(x0,1)")
+        self.assertFalse(search_memory(self.db, "TOP2000U-D0"))
+        for tag in self.cats:
+            row = candidate(
+                tag,
+                dict(expression="rank(x0)", description="x", neutralization="INDUSTRY"),
+                self.cats,
+                self.ops,
+                "claude",
+            )
+            row.update(state="Checked", status="REPAIR")
+            self.db.save(row)
+        self.assertEqual(len(feedback(self.db)), 1)
 
     def test_outage(self):
         with patch.object(Claude, "request", side_effect=RuntimeError):
