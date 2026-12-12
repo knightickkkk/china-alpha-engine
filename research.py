@@ -179,6 +179,13 @@ Return ONLY JSON {"reviews":[{"id":"result id","action":"REPAIR","reason":"brief
 
 def researcher(key, out, cats, ops, stop, web):
     db = Ledger(out)
+    try:
+        _research_loop(key, out, cats, ops, stop, web, db)
+    finally:
+        db.db.close()
+
+
+def _research_loop(key, out, cats, ops, stop, web, db):
     sampler = Sampler(cats)
     client = None
     brief = ""
