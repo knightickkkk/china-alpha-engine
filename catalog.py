@@ -1,6 +1,8 @@
 """CHN discovery and expression screening. Never use a guessed universe."""
 
 import ast
+import re
+from functools import lru_cache
 import json
 import math
 import random
@@ -160,6 +162,60 @@ class Sampler:
         return t, name
 
 
+@lru_cache(maxsize=512)
+def signature(name, definition):
+    """Read the active account's function form, including named options."""
+    special = {
+        "bucket": 'bucket(x, range="", buckets="", skipBoth=false, NaNGroup=false)',
+        "ts_backfill": "ts_backfill(x, lookback, k=1)",
+    }
+    fallback = {
+        "rank": "x, rate=2",
+        "vec_avg": "x",
+        "ts_rank": "x,d,constant=0",
+        "ts_mean": "x,d",
+        "ts_delta": "x,d",
+        "ts_std_dev": "x,d",
+        "to_nan": "x,value=0,reverse=false",
+    }
+    if name in {"less", "less_equal", "greater", "greater_equal", "equal", "not_equal"}:
+        return ("x", "y"), (), False
+    match = re.search(
+        r"\b" + re.escape(name) + r"\s*\(([^()]*)\)",
+        special.get(name, definition or ""),
+    )
+    args = match.group(1) if match else fallback.get(name)
+    if args is None:
+        raise ValueError("No usable signature")
+    required = []
+    optional = []
+    for token in args.replace("...", "").replace("..", "").split(","):
+        token = token.strip()
+        if not token:
+            continue
+        key = token.split("=")[0].strip()
+        (optional if "=" in token else required).append(key)
+    return (
+        tuple(required),
+        tuple(optional),
+        ".." in args or name in {"add", "multiply", "min", "max"},
+    )
+
+
+def validate_call(node, ops):
+    name = node.func.id
+    required, optional, variadic = signature(name, ops[name])
+    if len(node.args) < len(required) or (
+        not variadic and len(node.args) > len(required)
+    ):
+        raise ValueError("Pass required arguments positionally and options by name")
+    keys = [k.arg for k in node.keywords]
+    if len(set(keys)) != len(keys) or not set(keys) <= set(optional):
+        raise ValueError("Unknown or repeated keyword")
+    if name == "bucket" and len({"range", "buckets"} & set(keys)) != 1:
+        raise ValueError("Choose one bucket definition")
+
+
 def candidate(tag, idea, cats, ops, lane):
     cat = cats[tag]
     expr = idea["expression"].strip()
@@ -171,6 +227,7 @@ def candidate(tag, idea, cats, ops, lane):
         if isinstance(node, ast.Call):
             if not isinstance(node.func, ast.Name) or node.func.id not in ops:
                 raise ValueError("Unknown operator")
+            validate_call(node, ops)
         elif isinstance(node, ast.Name):
             if node.id in cat["fields"]:
                 fields.add(node.id)
