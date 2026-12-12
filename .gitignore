@@ -1,0 +1,9 @@
+__pycache__/
+*.db*
+*.log
+*.xlsx
+*.json
+.env*
+results*/
+.venv/
+.ruff_cache/
