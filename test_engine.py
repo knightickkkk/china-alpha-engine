@@ -168,6 +168,61 @@ class Tests(unittest.TestCase):
         self.assertEqual(research_round(c, self.db, self.s, self.ops, ""), 1)
         self.assertEqual(self.db.rows()[self.r["key"]]["decision"], "REPAIR")
 
+    def test_incomplete_reply(self):
+        from research import ReplyError
+
+        self.r.update(state="Checked", status="REPAIR")
+        self.db.save(self.r)
+        c = Mock()
+        c.ask.side_effect = ["no braces", '{"reviews":[']
+        with self.assertRaises(ReplyError):
+            research_round(c, self.db, self.s, self.ops, "")
+        self.assertEqual(c.ask.call_count, 2)
+        self.assertNotIn("decision", self.db.rows()[self.r["key"]])
+
+    def test_structured_recovery(self):
+        batch = dict(
+            reviews=[],
+            ideas=[
+                dict(
+                    expression="rank(x0)", description="test", neutralization="INDUSTRY"
+                )
+            ],
+        )
+        for failure in [
+            dict(stop_reason="max_tokens"),
+            RuntimeError("Anthropic HTTP 400"),
+        ]:
+            c = Claude.__new__(Claude)
+            c.models = {"sonnet": "test"}
+            c.request = Mock(
+                side_effect=[
+                    failure,
+                    dict(
+                        content=[
+                            dict(type="tool_use", name="record_batch", input=batch)
+                        ]
+                        if isinstance(failure, RuntimeError)
+                        else [dict(type="text", text=json.dumps(batch))]
+                    ),
+                ]
+            )
+            self.assertEqual(research_round(c, self.db, self.s, self.ops, ""), 1)
+            self.assertIn("output_config", c.request.call_args_list[0].args[1])
+            if isinstance(failure, RuntimeError):
+                self.assertIn("tool_choice", c.request.call_args.args[1])
+            self.db.db.execute("DELETE FROM runs")
+
+    def test_near_miss_priority(self):
+        from research import feedback
+
+        other = self.idea()
+        other.update(state="Checked", status="REPAIR", checks=[dict(result="FAIL")] * 5)
+        self.db.save(other)
+        self.r.update(state="Checked", status="REPAIR", checks=[dict(result="FAIL")])
+        self.db.save(self.r)
+        self.assertEqual(feedback(self.db)[0]["key"], self.r["key"])
+
     def test_outage(self):
         with patch.object(Claude, "request", side_effect=RuntimeError):
             with self.assertRaises(RuntimeError):
