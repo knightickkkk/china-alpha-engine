@@ -219,12 +219,29 @@ class Tests(unittest.TestCase):
                 db.db.close()
             release.set()
 
+        import sqlite3
+        connections = []
+        connect = sqlite3.connect
+
+        class Tracked(sqlite3.Connection):
+            closed = False
+
+            def close(self):
+                super().close()
+                self.closed = True
+
+        def tracked_connect(*args, **kwargs):
+            conn = connect(*args, **kwargs, factory=Tracked)
+            connections.append(conn)
+            return conn
+
         timer = threading.Timer(25, stop.set)
         t = threading.Thread(target=inject)
         t.start()
         timer.start()
         try:
             with (
+                patch.object(sqlite3, "connect", tracked_connect),
                 patch.object(b, "Brain", Service),
                 patch.object(b, "notify"),
                 patch("run_pipeline.references", return_value=[]),
@@ -242,6 +259,7 @@ class Tests(unittest.TestCase):
         finally:
             timer.cancel()
             t.join()
+        self.assertTrue(connections and all(c.closed for c in connections))
         self.assertTrue(full.is_set())
         self.assertEqual(len(launched), 9)
         self.assertEqual(launched[8], "rank(x0)")
