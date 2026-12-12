@@ -17,7 +17,7 @@ from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 import brain as b
 from catalog import Sampler, discover, reserve
 from portfolio import comparison, references
-from research import Claude, enqueue, researcher
+from research import API_PREFIXES, Claude, enqueue, researcher
 
 REQUIRED = set(
     "LOW_SHARPE LOW_FITNESS LOW_TURNOVER HIGH_TURNOVER CONCENTRATED_WEIGHT LOW_SUB_UNIVERSE_SHARPE SELF_CORRELATION PROD_CORRELATION REGULAR_SUBMISSION".split()
@@ -385,7 +385,7 @@ def main():
         if args.mode == "models":
             Claude(key)
             return
-        if key and not key.startswith("sk-ant-api"):
+        if key and not key.startswith(API_PREFIXES):
             raise SystemExit(
                 "Unrecognized key. No key sent. Use an Anthropic Console API key."
             )
