@@ -11,9 +11,12 @@ from brain import Ledger
 from catalog import Sampler, candidate
 
 
+API_PREFIXES = ("sk-ant-api", "sk-ant-usr-")
+
+
 class Claude:
     def __init__(self, key):
-        if not key.startswith("sk-ant-api"):
+        if not key.startswith(API_PREFIXES):
             raise ValueError(
                 "Expected an Anthropic Console API key. Claude Code login tokens are not accepted."
             )
