@@ -1,6 +1,9 @@
 """Local WorldQuant BRAIN simulation and Excel runner."""
 
 import getpass
+import errno
+import ipaddress
+import subprocess
 import hashlib
 import json
 import logging
@@ -372,6 +375,56 @@ def notify(cfg, title, message, click=None):
         raise RuntimeError(f"ntfy HTTP {r.status_code}")
 
 
+def relay_server(cfg, handler):
+    """Keep the saved binding when available. Never fall back to a LAN or wildcard address."""
+    try:
+        return ThreadingHTTPServer((cfg["relay_host"], 8765), handler)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 10049 and exc.errno not in (
+            10049,
+            errno.EADDRNOTAVAIL,
+        ):
+            raise
+    try:
+        cli = os.path.join(
+            os.environ.get("ProgramFiles", r"C:\Program Files"),
+            "Tailscale",
+            "tailscale.exe",
+        )
+        if not os.path.isfile(cli):
+            cli = "tailscale"
+        status = json.loads(
+            subprocess.check_output(
+                [cli, "status", "--json"], timeout=8, stderr=subprocess.DEVNULL
+            )
+        )
+        if status.get("BackendState") != "Running":
+            raise ValueError("Tailscale is offline")
+        net = ipaddress.ip_network("100.64.0.0/10")
+        host = next(
+            x for x in status["Self"]["TailscaleIPs"] if ipaddress.ip_address(x) in net
+        )
+        if host == cfg["relay_phone"]:
+            raise ValueError("Saved phone IP belongs to this laptop")
+        server = ThreadingHTTPServer((host, 8765), handler)
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        StopIteration,
+        subprocess.SubprocessError,
+    ) as error:
+        raise RuntimeError(
+            "Saved relay address unavailable. Connect Tailscale on this laptop, "
+            "check 'tailscale ip -4' and verify the saved phone IP, then retry .\\start.cmd phone."
+        ) from error
+    print(
+        "Using current laptop Tailscale address for this relay. Saved settings unchanged."
+    )
+    return server
+
+
 @contextmanager
 def phone_relay(cfg, destination=None):
     """Serve one temporary link, bound to the laptop VPN IP and restricted to the phone."""
@@ -405,11 +458,11 @@ def phone_relay(cfg, destination=None):
         def log_message(self, *args):
             pass
 
-    with ThreadingHTTPServer((cfg["relay_host"], 8765), Handler) as server:
+    with relay_server(cfg, Handler) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            yield f"http://{cfg['relay_host']}:8765{path}", opened
+            yield f"http://{server.server_address[0]}:8765{path}", opened
         finally:
             server.shutdown()
             thread.join()
