@@ -754,3 +754,89 @@ class CredentialTests(unittest.TestCase):
             self.assertEqual(self.resolve("run"), self.key)
         self.prompt.assert_not_called()
         self.vault.set_password.assert_not_called()
+
+
+class OneNotificationTests(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(patch.stopall)
+        patch("builtins.input", return_value="user").start()
+        patch("brain.getpass.getpass", return_value="password").start()
+        self.login = b.Login(dict(phone_links=True))
+        self.login.version = 1
+        self.notify = patch.object(b, "notify").start()
+        self.session = (
+            patch.object(b.requests, "Session")
+            .start()
+            .return_value.__enter__.return_value
+        )
+        self.session.cookies = []
+        self.challenge = Mock(
+            status_code=401,
+            url=b.API + "/authentication",
+            headers={"WWW-Authenticate": "persona", "Location": "/verify"},
+        )
+        self.clock = 0
+        patch.object(b.time, "monotonic", side_effect=lambda: self.clock).start()
+
+        def advance(seconds):
+            self.clock += seconds
+
+        self.login.stop.wait = advance
+
+    def workers(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(8) as pool:
+            return [
+                f.exception()
+                for f in [pool.submit(self.login.renew, 1) for _ in range(8)]
+            ]
+
+    def test_timeout_stops_all_workers(self):
+        self.session.post.side_effect = [self.challenge] + [Mock(status_code=202)] * 120
+        errors = self.workers()
+        self.assertTrue(all(isinstance(e, b.LoginStopped) for e in errors))
+        self.assertTrue(self.login.stop.is_set())
+        self.assertEqual(self.clock, 600)
+        self.notify.assert_called_once()
+        with patch.object(b.requests, "request") as req:
+            with self.assertRaises(b.LoginStopped):
+                b.BrainSession(self.login).request("GET", b.API + "/operators")
+            req.assert_not_called()
+
+    def test_success_then_new_expiry(self):
+        success = Mock(status_code=201)
+        success.json.return_value = {"token": {"expiry": 3600}}
+        self.session.post.side_effect = [
+            self.challenge,
+            Mock(status_code=202),
+            success,
+            self.challenge,
+            success,
+        ]
+        self.assertEqual(self.workers(), [None] * 8)
+        self.notify.assert_called_once()
+        self.assertEqual(self.login.version, 2)
+        self.assertFalse(self.login.stop.is_set())
+        self.login.renew(2)
+        self.assertEqual(self.notify.call_count, 2)
+
+    def test_retry_after_does_not_extend_deadline(self):
+        self.session.post.side_effect = [
+            self.challenge,
+            Mock(status_code=429, headers={"Retry-After": "1800"}),
+        ]
+        with self.assertRaises(b.LoginStopped):
+            self.login.renew(1)
+        self.assertEqual(self.clock, 600)
+        self.notify.assert_called_once()
+
+    def test_no_claude_requests_after_shutdown(self):
+        client = Claude.__new__(Claude)
+        client.stop = self.login.stop
+        client.verifying = self.login.verifying
+        client.stop.set()
+        with patch("research.requests.request") as req:
+            with self.assertRaises(RuntimeError):
+                client.request("messages", {})
+            req.assert_not_called()
