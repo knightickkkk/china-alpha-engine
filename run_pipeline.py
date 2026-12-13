@@ -245,6 +245,8 @@ def active_count(db):
 
 
 def run(cfg, login, out, cats, ops, key, web, stop=None):
+    if stop is None:
+        stop = login.stop
     refs = references(b.Brain(b.BrainSession(login)), out)
     db = b.Ledger(out)
     try:
@@ -333,6 +335,8 @@ def _schedule(cfg, login, out, cats, ops, key, web, stop, refs, db):
                     b.simulate(brain, local, held, launch_only=role == "launch")
                     if role == "launch" and held.get("location"):
                         pacer.accepted(active)
+            except b.LoginStopped:
+                return
             except b.LaunchLimited as exc:
                 print("Launch cooldown", pacer.limited(active, exc.delay))
             except Exception as exc:
@@ -359,8 +363,9 @@ def _schedule(cfg, login, out, cats, ops, key, web, stop, refs, db):
             + ["check"] * 4
         ]
         if key:
-            jobs.append(pool.submit(researcher, key, out, cats, ops, stop, web))
-        warned = -1
+            jobs.append(
+                pool.submit(researcher, key, out, cats, ops, stop, web, login.verifying)
+            )
         last = 0
         try:
             while not stop.wait(15):
@@ -376,20 +381,6 @@ def _schedule(cfg, login, out, cats, ops, key, web, stop, refs, db):
                     db.count_state("Launch unconfirmed"),
                     flush=True,
                 )
-                if (
-                    login.expires
-                    and time.time() > login.expires - 600
-                    and warned != login.version
-                ):
-                    try:
-                        b.notify(
-                            cfg,
-                            "BRAIN session nearing expiry",
-                            "Keep your phone nearby for a verification request.",
-                        )
-                        warned = login.version
-                    except Exception:
-                        print("Expiry alert failed")
                 if time.time() - last >= 180:
                     try:
                         export(db, out)
@@ -400,7 +391,10 @@ def _schedule(cfg, login, out, cats, ops, key, web, stop, refs, db):
             print("Stopping launches and saving progress")
         finally:
             stop.set()
-    export(db, out)
+    try:
+        export(db, out)
+    except PermissionError:
+        print("Workbook locked. Progress remains in china_research.db.")
 
 
 VAULT_ID = ("ChinaAlphaEngine.Anthropic", "anthropic")
@@ -520,4 +514,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except b.LoginStopped as exc:
+        raise SystemExit(str(exc)) from None
