@@ -818,6 +818,7 @@ class OneNotificationTests(unittest.TestCase):
         self.notify.assert_called_once()
         self.assertEqual(self.login.version, 2)
         self.assertFalse(self.login.stop.is_set())
+        self.clock += 3600
         self.login.renew(2)
         self.assertEqual(self.notify.call_count, 2)
 
@@ -840,3 +841,32 @@ class OneNotificationTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 client.request("messages", {})
             req.assert_not_called()
+
+
+    def test_login_limit_stops_all_workers(self):
+        self.session.post.return_value = Mock(status_code=429, headers={"Retry-After":"900"})
+        errors = self.workers()
+        self.session.post.assert_called_once()
+        self.assertTrue(all(isinstance(e,b.LoginStopped) for e in errors))
+        self.assertTrue(any("900s" in str(e) for e in errors))
+        self.assertTrue(self.login.stop.is_set())
+        self.notify.assert_not_called()
+
+    def test_no_assumed_cooldown(self):
+        self.session.post.return_value = Mock(status_code=429, headers={})
+        with self.assertRaisesRegex(b.LoginStopped, "no usable retry time"):
+            self.login.renew(1)
+        self.session.post.assert_called_once()
+
+    def test_invalid_credentials_stop_workers(self):
+        self.session.post.return_value = Mock(status_code=401, headers={})
+        self.workers()
+        self.session.post.assert_called_once()
+        self.assertTrue(self.login.stop.is_set())
+
+    def test_rapid_reauthentication_blocked(self):
+        self.login.last_success = 0
+        self.clock = 10
+        self.workers()
+        self.session.post.assert_not_called()
+        self.assertTrue(self.login.stop.is_set())
