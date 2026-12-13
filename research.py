@@ -96,6 +96,16 @@ class Claude:
         print("Available models", self.models)
 
     def request(self, path, body=None):
+        stop = getattr(self, "stop", None)
+        if stop is not None:
+            while (
+                self.verifying is not None
+                and self.verifying.is_set()
+                and not stop.is_set()
+            ):
+                stop.wait(1)
+            if stop.is_set():
+                raise RuntimeError("Research stopped")
         r = requests.request(
             "POST" if body else "GET",
             "https://api.anthropic.com/v1/" + path,
@@ -465,15 +475,15 @@ Return ONLY JSON {"reviews":[{"id":"result id","action":"REPAIR","reason":"brief
     return added
 
 
-def researcher(key, out, cats, ops, stop, web):
+def researcher(key, out, cats, ops, stop, web, verifying=None):
     db = Ledger(out)
     try:
-        _research_loop(key, out, cats, ops, stop, web, db)
+        _research_loop(key, out, cats, ops, stop, web, db, verifying)
     finally:
         db.db.close()
 
 
-def _research_loop(key, out, cats, ops, stop, web, db):
+def _research_loop(key, out, cats, ops, stop, web, db, verifying=None):
     sampler = Sampler(cats)
     client = None
     brief = ""
@@ -481,8 +491,13 @@ def _research_loop(key, out, cats, ops, stop, web, db):
     turn = 0
     while not stop.is_set():
         try:
+            if verifying is not None and verifying.is_set():
+                stop.wait(1)
+                continue
             if not client:
                 client = Claude(key)
+                client.stop = stop
+                client.verifying = verifying
             count = db.db.execute("""SELECT count(*) FROM runs WHERE json_extract(record,'$.state')='Ready'
               AND json_extract(record,'$.lane')='claude'""").fetchone()[0]
             if count >= 16:
