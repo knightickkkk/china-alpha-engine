@@ -490,6 +490,7 @@ class Login:
         self.lock = Lock()
         self.stop = threading.Event()
         self.verifying = threading.Event()
+        self.last_success = None
         self.version = 0
         self.expires = 0
         self.cookies = requests.cookies.RequestsCookieJar()
@@ -500,7 +501,10 @@ class Login:
             if version != self.version:
                 return
             try:
+                if self.last_success is not None and time.monotonic() - self.last_success < 60:
+                    raise LoginStopped("Session rejected within 60s of sign-in.")
                 self._authenticate()
+                self.last_success = time.monotonic()
             except Exception as exc:
                 if self.verifying.is_set():
                     self.stop.set()
@@ -511,7 +515,12 @@ class Login:
                     raise LoginStopped(
                         "Restart manually when ready to verify."
                     ) from exc
-                raise
+                self.stop.set()
+                reason = str(exc) if isinstance(exc, (LoginStopped, PermissionError)) else type(exc).__name__
+                message = f"BRAIN sign-in stopped. {reason} No automatic retry."
+                if version:
+                    print(message, flush=True)
+                raise LoginStopped(message) from None
             finally:
                 self.verifying.clear()
 
@@ -528,17 +537,17 @@ class Login:
                 timeout=40,
                 allow_redirects=False,
             )
-            while r.status_code == 429:
-                delay = max(60, pause_seconds(r.headers.get("Retry-After")))
-                print(f"BRAIN sign-in rate limited. Waiting {delay:g}s.", flush=True)
-                self.stop.wait(delay)
-                self.ensure_running()
-                r = s.post(
-                    API + "/authentication",
-                    auth=auth,
-                    timeout=40,
-                    allow_redirects=False,
-                )
+            self.ensure_running()
+            if r.status_code == 429:
+                header = r.headers.get("Retry-After")
+                hint = "BRAIN provided no usable retry time."
+                if header:
+                    try:
+                        delay = pause_seconds(header)
+                        hint = f"Wait at least {delay:.0f}s before restarting."
+                    except (ValueError, TypeError, OverflowError):
+                        pass
+                raise LoginStopped(f"HTTP 429 (rate limited). {hint}")
             if (
                 r.status_code == 401
                 and "persona" in r.headers.get("WWW-Authenticate", "").lower()
