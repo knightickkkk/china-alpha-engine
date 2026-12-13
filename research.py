@@ -6,6 +6,7 @@ import random
 import time
 
 import requests
+import strategy as st
 
 from brain import Ledger
 from catalog import Sampler, candidate
@@ -171,7 +172,7 @@ def enqueue(db, row):
         return _insert(db, row)
 
 
-def feedback(db, tags=None):
+def feedback(db, tags=None, reserve_specialists=False):
     scopes = list(tags) if tags is not None else None
     sql = """WITH eligible AS (
       SELECT record,rowid AS seq,json_extract(record,'$.tag') AS scope,
@@ -186,9 +187,18 @@ def feedback(db, tags=None):
     ), ranked AS (
       SELECT *,row_number() OVER (ORDER BY CASE WHEN fails IN (1,2) THEN fails ELSE 3 END,
         priority DESC,seq) AS pos FROM eligible
+        WHERE NOT (? AND fails IN (1,2) AND json_extract(record,'$.status')='REPAIR'
+        AND EXISTS (SELECT 1 FROM json_each(record,'$.checks') c
+        WHERE json_extract(c.value,'$.result')='FAIL' AND (
+          (json_extract(c.value,'$.name')='PROD_CORRELATION' AND coalesce(json_extract(record,'$.specialists.correlation.done'),0)=0)
+          OR (json_extract(c.value,'$.name') GLOB 'LOW_ROBUST_UNIVERSE_*' AND coalesce(json_extract(record,'$.specialists.robust.done'),0)=0)
+        )))
     ) SELECT record FROM ranked WHERE scope=(SELECT scope FROM ranked WHERE pos=1) ORDER BY pos LIMIT 8"""
     arg = json.dumps(scopes) if scopes is not None else None
-    return [json.loads(x[0]) for x in db.db.execute(sql, (time.time(), arg, arg))]
+    return [
+        json.loads(x[0])
+        for x in db.db.execute(sql, (time.time(), arg, arg, reserve_specialists))
+    ]
 
 
 def search_memory(db, tag, fields=(), datasets=(), failures=(), limit=8):
@@ -271,21 +281,46 @@ def compact(r):
     } | {"id": r["key"][:16]}
 
 
-def research_round(client, db, sampler, ops, brief):
+def research_round(client, db, sampler, ops, brief, role="general"):
     recover_repairs(db)
-    rows = feedback(db, sampler.cats)
+    if role in st.SPECIAL:
+        st.reopen_rejected(db)
+        rows = st.eligible(db, role, sampler.cats)
+        if not rows:
+            role = "general"
+    if role == "general":
+        use_specialists = (
+            isinstance(getattr(client, "models", None), dict)
+            and "opus" in client.models
+        )
+        rows = feedback(db, sampler.cats, use_specialists)
+        if not rows and use_specialists:
+            role = "discovery"
+    elif role == "discovery":
+        rows = []
     try:
-        return _batch(client, db, sampler, ops, brief, rows)
+        return _batch(client, db, sampler, ops, brief, rows, role)
     except ReplyError:
         for row in rows:
-            postpone(row)
+            if role in st.SPECIAL:
+                st.remember_specialist(row, role)
+            else:
+                postpone(row)
             db.save(row)
         raise
 
 
-def _batch(client, db, sampler, ops, brief, rows):
+def _batch(client, db, sampler, ops, brief, rows, role):
     tag = rows[0]["tag"] if rows else sampler.pick()[0]
     cat = sampler.cats[tag]
+    records = st.history(db, tag)
+    stats = st.evidence(records, role if role in st.SPECIAL else "general")
+    family = "opus" if role in st.SPECIAL else "sonnet"
+    instruction = st.INSTRUCTIONS[role]
+    if role in st.SPECIAL:
+        instruction += " Propose up to six controlled repairs only. Every candidate needs a parent in this batch and a matching REPAIR review. Prefer successful mutation types but include an untested alternative."
+    instruction += " Mutation evidence is observational and scoped to this universe and delay. Score is (better minus worse)/(trials+6). Use it as a weak prior. Never invent correlation or missing checks."
+
     names = {sampler.pick(tag)[1] for _ in range(40)}
     names.update(n for r in rows for n in r["fields"] if n in cat["fields"])
     for typ in ("GROUP", "EVENT"):
@@ -311,31 +346,38 @@ def _batch(client, db, sampler, ops, brief, rows):
             if x.get("result") == "FAIL" and "name" in x
         ],
     )
-    prompt = """Act as generator, critic and repair researcher. Review every result, including rejection notes.
+    prompt = (
+        instruction
+        + "\n"
+        + """Act as generator, critic and repair researcher. Review every result, including rejection notes.
 Choose REPAIR, DISCARD or KEEP independently. Prioritize zero failed checks, low turnover, stable yearly performance,
 low correlation and diversity for regular submissions and China competition. Prefer high weights without neglecting novelty.
-Keep each reason below 30 words and descriptions below 70 words. Repair one- or two-fail results first. Propose 4 simple original expressions in the target scope.
+Keep each reason below 30 words and descriptions below 70 words. Repair one- or two-fail results first. Follow the role instructions. Use simple expressions in the target scope.
 Only use listed operators and fields. Reduce vectors, respect event and group types. One Python-compatible expression,
 no assignments. Use named optional arguments, e.g. to_nan(x, value=-1). Every REPAIR needs a novel proposal with the exact 16-character result id in parent. Use empty parent for independent ideas. A repair must identify its parent and explain the changed parameter. Don't assume reversing works.
 Return ONLY JSON {"reviews":[{"id":"result id","action":"REPAIR","reason":"brief evidence"}],
 "ideas":[{"expression":"...","parent":"id or empty","description":"Idea ... Data ... Operators ... Change and rationale ...",
 "decay":10,"neutralization":"INDUSTRY","truncation":0.06,"maxTrade":"OFF"}]}.
-""" + json.dumps(
-        dict(
-            target=tag,
-            neutralizations=cat["neuts"],
-            fields=fields,
-            operators=ops,
-            director=brief,
-            results=list(map(compact, rows)),
-            history=past,
-        ),
-        ensure_ascii=False,
+"""
+        + json.dumps(
+            dict(
+                target=tag,
+                role=role,
+                mutation_evidence=stats,
+                neutralizations=cat["neuts"],
+                fields=fields,
+                operators=ops,
+                director=brief,
+                results=list(map(compact, rows)),
+                history=past,
+            ),
+            ensure_ascii=False,
+        )
     )
     expected = {r["key"][:16] for r in rows}
     for attempt, budget in enumerate((6000, 10000)):
         try:
-            answer = client.ask("sonnet", prompt, structured=True, budget=budget)
+            answer = client.ask(family, prompt, structured=True, budget=budget)
             obj = parse_batch(answer)
             reviews = {
                 x["id"]: x
@@ -365,22 +407,33 @@ Return ONLY JSON {"reviews":[{"id":"result id","action":"REPAIR","reason":"brief
         parent = idea.get("parent", "")
         if not isinstance(parent, str) or (parent and parent not in expected):
             continue
+        if role in st.SPECIAL and reviews.get(parent, {}).get("action") != "REPAIR":
+            continue
+        if role == "discovery" and parent:
+            continue
         try:
             child = candidate(tag, idea, sampler.cats, ops, "claude")
         except (ValueError, TypeError, KeyError, SyntaxError, AttributeError):
             continue
+        child["agent"] = role
+        child["family"] = family
+        if child["key"][:16] in records:
+            continue
         prepared.append(child)
+    prepared = st.select(prepared, records, stats, role)
     added = 0
     linked = {}
     with db.db:
         for child in prepared:
             if _insert(db, child):
                 added += 1
-                linked[child["parent"]] = child["key"]
+                linked.setdefault(child["parent"], []).append(child["key"])
         for row in rows:
             rid = row["key"][:16]
             review = reviews.get(rid)
-            if not review or (review["action"] == "REPAIR" and rid not in linked):
+            if role in st.SPECIAL:
+                st.remember_specialist(row, role, review, linked.get(rid, []))
+            elif not review or (review["action"] == "REPAIR" and rid not in linked):
                 postpone(row)
             else:
                 row.update(
@@ -388,7 +441,7 @@ Return ONLY JSON {"reviews":[{"id":"result id","action":"REPAIR","reason":"brief
                     reason=str(review.get("reason", ""))[:1500],
                 )
                 if review["action"] == "REPAIR":
-                    row["repair_child"] = linked[rid]
+                    row["repair_child"] = linked[rid][0]
                 if row["status"] != "READY":
                     row["status"] = (
                         "DISCARDED" if row["decision"] == "DISCARD" else "REPAIR"
@@ -405,6 +458,8 @@ Return ONLY JSON {"reviews":[{"id":"result id","action":"REPAIR","reason":"brief
         len(rows),
         "proposed",
         len(ideas),
+        role,
+        family,
         flush=True,
     )
     return added
@@ -423,6 +478,7 @@ def _research_loop(key, out, cats, ops, stop, web, db):
     client = None
     brief = ""
     next_plan = 0
+    turn = 0
     while not stop.is_set():
         try:
             if not client:
@@ -461,12 +517,16 @@ def _research_loop(key, out, cats, ops, stop, web, db):
                     )
                 except Exception as e:
                     print("Director delayed", type(e).__name__)
-            added = research_round(client, db, sampler, ops, brief)
-            stop.wait(5 if added else 45)
+            role = st.ROLES[turn % len(st.ROLES)]
+            turn += 1
+            if role in st.SPECIAL and "opus" not in client.models:
+                role = "general"
+            added = research_round(client, db, sampler, ops, brief, role)
+            stop.wait(5 if added else 15)
         except Exception as exc:
             print(
                 "Claude paused. Reserve remains active.",
                 str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__,
                 flush=True,
             )
-            stop.wait(180 if isinstance(exc, ReplyError) else 90)
+            stop.wait(15 if isinstance(exc, ReplyError) else 90)
