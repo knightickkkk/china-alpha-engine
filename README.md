@@ -58,3 +58,18 @@ Stop the runner before upgrading. Replace the source files together and restart 
 - Claude receives up to eight same-scope examples from the entire reviewed history, ranked by shared fields, datasets and failed tests. This is automatic local retrieval using research.search_memory. No external memory service is required.
 - Expressions use required positional inputs and named optional settings. Operators without a readable signature or a supported fallback are skipped. Arity validation cannot guarantee type compatibility or BRAIN acceptance.
 - READY additionally requires returns, robust universe Sharpe and returns, data diversity, D0 submission for delay zero, and a passing two-year or ladder Sharpe check. These requirements reflect the observed CHN workbook. If BRAIN changes the check names, incomplete evidence leaves the result pending. Startup rechecks previously READY records missing required evidence before sending alerts.
+
+## Specialist research cycle
+
+The same eight BRAIN slots serve a rotating queue of Claude research batches. Calls run sequentially in the research worker so reviews cannot race. The reserve continues during calls. With both model families available, the cycle is
+
+1. Opus reviews production-correlation misses.
+2. Opus reviews robust-universe Sharpe and return misses.
+3. Sonnet explores independent hypotheses with no parent. Expressions matching a previous structure after whitespace and numerical parameter changes are filtered out.
+4. Sonnet handles general feedback.
+
+Each specialist reviews up to three same-scope parents with one or two failures. Previously reviewed REPAIR candidates qualify, including those generated before this update. Explicit discards are preserved. A specialist with no eligible work yields to general review. Without Opus, general review picks up those candidates. Unused review turns may go to discovery. One turn in four is reserved for discovery, not a fixed share of completed simulations. More frequent Opus calls may increase API charges.
+
+The engine computes mutation outcomes from linked local records for the current delay and universe. It compares normalized gaps on the specialist's failed checks and penalizes extra failures. General research uses changes in failure count. Missing parent failure results and pending children receive no credit. The empirical score is (improvements minus regressions) divided by (comparable trials plus six). Scores guide prompts and candidate ordering. When six specialist proposals compete for four trials, selection covers each represented parent and leaves room for a less tested mutation. These are observational comparisons. A better score does not imply eligibility or future returns.
+
+Excel appends Agent, Mutation and Prior score. Older rows keep their original lane labels. Use the entire updated project including strategy.py. Existing database, keyring, Tailscale setup and manual submission workflow remain in place.
