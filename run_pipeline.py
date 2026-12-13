@@ -161,6 +161,9 @@ def export(db, out):
         "Daily PnL summary",
         "Yearly",
         "Updated",
+        "Agent",
+        "Mutation",
+        "Prior score",
     ]
     sheets = {
         n: book.create_sheet(n)
@@ -202,6 +205,9 @@ def export(db, out):
             r.get("pnl_summary"),
             r.get("yearly"),
             r.get("updated"),
+            r.get("agent", r["lane"]),
+            r.get("mutation"),
+            r.get("prior_score"),
         ]
         sheet = sheets[status]
         sheet.append(
