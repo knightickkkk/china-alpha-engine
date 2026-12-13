@@ -117,6 +117,13 @@ class Brain:
         self.session = session
         self.fields = {}
 
+    def pause(self, seconds):
+        if isinstance(self.session, BrainSession):
+            self.session.login.stop.wait(seconds)
+            self.session.login.ensure_running()
+        else:
+            time.sleep(seconds)
+
     def read(self, path, *, method="GET", params=None):
         end = time.monotonic() + (1800 if path.startswith("/simulations/") else 600)
         while True:
@@ -162,7 +169,7 @@ class Brain:
             delay = pause_seconds(r.headers.get("Retry-After"))
             if time.monotonic() + delay >= end:
                 raise Deferred("Server still busy. Resume later.")
-            time.sleep(delay)
+            self.pause(delay)
 
     def verify_fields(self, settings, fields):
         scope = {
@@ -233,7 +240,7 @@ class Brain:
                 return data["alpha"]
             if data.get("status") in ("ERROR", "FAIL", "CANCELLED"):
                 raise Rejected(str(data.get("message") or data["status"]))
-            time.sleep(3)
+            self.pause(3)
         raise Deferred("Simulation is still running. Use resume.")
 
 
@@ -468,99 +475,146 @@ def phone_relay(cfg, destination=None):
             thread.join()
 
 
+VERIFY_SECONDS = 600
+
+
+class LoginStopped(PermissionError):
+    """A new login must be started manually."""
+
+
 class Login:
     def __init__(self, cfg):
         self.cfg = cfg
         self.user = input("BRAIN email: ").strip()
         self.password = getpass.getpass("BRAIN password (in memory only): ")
         self.lock = Lock()
+        self.stop = threading.Event()
+        self.verifying = threading.Event()
         self.version = 0
         self.expires = 0
         self.cookies = requests.cookies.RequestsCookieJar()
 
     def renew(self, version):
         with self.lock:
+            self.ensure_running()
             if version != self.version:
                 return
-            with requests.Session() as s, ExitStack() as temporary:
-                auth = (self.user, self.password)
+            try:
+                self._authenticate()
+            except Exception as exc:
+                if self.verifying.is_set():
+                    self.stop.set()
+                    print(
+                        "BRAIN verification incomplete. Stopping without another notification.",
+                        flush=True,
+                    )
+                    raise LoginStopped(
+                        "Restart manually when ready to verify."
+                    ) from exc
+                raise
+            finally:
+                self.verifying.clear()
+
+    def ensure_running(self):
+        if self.stop.is_set():
+            raise LoginStopped("BRAIN login stopped.")
+
+    def _authenticate(self):
+        with requests.Session() as s, ExitStack() as temporary:
+            auth = (self.user, self.password)
+            r = s.post(
+                API + "/authentication",
+                auth=auth,
+                timeout=40,
+                allow_redirects=False,
+            )
+            while r.status_code == 429:
+                delay = max(60, pause_seconds(r.headers.get("Retry-After")))
+                print(f"BRAIN sign-in rate limited. Waiting {delay:g}s.", flush=True)
+                self.stop.wait(delay)
+                self.ensure_running()
                 r = s.post(
                     API + "/authentication",
                     auth=auth,
                     timeout=40,
                     allow_redirects=False,
                 )
-                while r.status_code == 429:
-                    delay = max(60, pause_seconds(r.headers.get("Retry-After")))
-                    print(
-                        f"BRAIN sign-in rate limited. Waiting {delay:g}s.", flush=True
-                    )
-                    time.sleep(delay)
-                    r = s.post(
-                        API + "/authentication",
-                        auth=auth,
-                        timeout=40,
-                        allow_redirects=False,
-                    )
+            if (
+                r.status_code == 401
+                and "persona" in r.headers.get("WWW-Authenticate", "").lower()
+            ):
+                url = urljoin(r.url, r.headers.get("Location", ""))
                 if (
-                    r.status_code == 401
-                    and "persona" in r.headers.get("WWW-Authenticate", "").lower()
+                    not r.headers.get("Location")
+                    or urlsplit(url).scheme != "https"
+                    or urlsplit(url).netloc != urlsplit(API).netloc
                 ):
-                    url = urljoin(r.url, r.headers.get("Location", ""))
-                    if (
-                        not r.headers.get("Location")
-                        or urlsplit(url).scheme != "https"
-                        or urlsplit(url).netloc != urlsplit(API).netloc
-                    ):
-                        raise ValueError("Unexpected BRAIN verification destination.")
-                    if self.cfg.get("alert_mode") == "free":
-                        click, _ = temporary.enter_context(phone_relay(self.cfg, url))
-                        notify(
-                            self.cfg,
-                            "BRAIN verification",
-                            "With Tailscale connected, tap to verify.",
-                            click,
-                        )
-                    elif self.cfg["phone_links"]:
-                        notify(
-                            self.cfg,
-                            "BRAIN verification",
-                            "Tap to complete the new identity check.",
+                    raise ValueError("Unexpected BRAIN verification destination.")
+                self.verifying.set()
+                if self.cfg.get("alert_mode") == "free":
+                    click, _ = temporary.enter_context(phone_relay(self.cfg, url))
+                    notify(
+                        self.cfg,
+                        "BRAIN verification",
+                        "With Tailscale connected, tap to verify.",
+                        click,
+                    )
+                elif self.cfg["phone_links"]:
+                    notify(
+                        self.cfg,
+                        "BRAIN verification",
+                        "Tap to complete the new identity check.",
+                        url,
+                    )
+                else:
+                    notify(
+                        self.cfg,
+                        "BRAIN verification",
+                        "Verification is needed on the laptop.",
+                    )
+                    webbrowser.open(url)
+                deadline = time.monotonic() + VERIFY_SECONDS
+                delay = 5
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise LoginStopped("Verification timed out")
+                    self.stop.wait(min(delay, remaining))
+                    self.ensure_running()
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise LoginStopped("Verification timed out")
+                    delay = 5
+                    try:
+                        r = s.post(
                             url,
+                            auth=auth,
+                            timeout=min(30, remaining),
+                            allow_redirects=False,
                         )
-                    else:
-                        notify(
-                            self.cfg,
-                            "BRAIN verification",
-                            "Verification is needed on the laptop.",
-                        )
-                        webbrowser.open(url)
-                    for _ in range(120):
-                        time.sleep(5)
-                        r = s.post(url, auth=auth, timeout=30, allow_redirects=False)
-                        if r.status_code in (200, 201):
-                            break
-                        if r.status_code not in (202, 401, 403, 429):
-                            break
-                        if r.status_code == 429:
-                            time.sleep(pause_seconds(r.headers.get("Retry-After")))
-                if r.status_code not in (200, 201):
-                    raise PermissionError(f"BRAIN sign-in HTTP {r.status_code}.")
-                self.cookies = s.cookies.copy()
-                expiries = [
-                    c.expires
-                    for c in self.cookies
-                    if c.expires and c.expires > time.time()
-                ]
-                try:
-                    ttl = r.json()["token"]["expiry"]
-                except (ValueError, KeyError, TypeError):
-                    ttl = None
-                if isinstance(ttl, (int, float)) and 0 < ttl <= 86400:
-                    expiries.append(time.time() + ttl)
-                self.expires = min(expiries, default=0)
-                self.version += 1
-                print("BRAIN session renewed.", flush=True)
+                    except (requests.Timeout, requests.ConnectionError):
+                        continue
+                    if r.status_code in (200, 201):
+                        break
+                    if r.status_code not in (202, 401, 403, 429, 500, 502, 503, 504):
+                        break
+                    if r.status_code == 429:
+                        delay = max(5, pause_seconds(r.headers.get("Retry-After")))
+            if r.status_code not in (200, 201):
+                raise PermissionError(f"BRAIN sign-in HTTP {r.status_code}.")
+            self.cookies = s.cookies.copy()
+            expiries = [
+                c.expires for c in self.cookies if c.expires and c.expires > time.time()
+            ]
+            try:
+                ttl = r.json()["token"]["expiry"]
+            except (ValueError, KeyError, TypeError):
+                ttl = None
+            if isinstance(ttl, (int, float)) and 0 < ttl <= 86400:
+                expiries.append(time.time() + ttl)
+            self.expires = min(expiries, default=0)
+            self.version += 1
+            print("BRAIN session renewed.", flush=True)
 
 
 class BrainSession:
@@ -577,6 +631,7 @@ class BrainSession:
             raise ValueError("Unexpected BRAIN URL.")
         for attempt in range(2):
             with self.login.lock:
+                self.login.ensure_running()
                 version = self.login.version
                 cookies = self.login.cookies.copy()
             r = requests.request(method, url, cookies=cookies, **kwargs)
