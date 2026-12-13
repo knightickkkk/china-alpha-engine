@@ -362,6 +362,199 @@ class Tests(unittest.TestCase):
             self.db.save(row)
         self.assertEqual(len(feedback(self.db)), 1)
 
+    def test_specialist_routing(self):
+        for failure, role in [
+            ("PROD_CORRELATION", "correlation"),
+            ("LOW_ROBUST_UNIVERSE_RETURNS", "robust"),
+        ]:
+            parent = self.idea("rank(x0)" if role == "robust" else "ts_mean(x0,10)")
+            parent.update(
+                status="REPAIR",
+                state="Checked",
+                decision="REPAIR",
+                checks=[dict(name=failure, result="FAIL", value=0.75, limit=0.7)],
+            )
+            self.db.save(parent)
+            rid = parent["key"][:16]
+            client = Mock()
+            client.ask.return_value = json.dumps(
+                dict(
+                    reviews=[dict(id=rid, action="REPAIR")],
+                    ideas=[
+                        dict(
+                            expression="ts_mean(x0,30)"
+                            if role == "robust"
+                            else "ts_mean(x0,40)",
+                            parent=rid,
+                            neutralization="INDUSTRY",
+                            description="test",
+                        )
+                    ],
+                )
+            )
+            self.assertEqual(
+                research_round(client, self.db, self.s, self.ops, "", role), 1
+            )
+            self.assertEqual(client.ask.call_args.args[0], "opus")
+            self.assertIn(role, client.ask.call_args.args[1])
+            records = self.db.rows()
+            visit = records[parent["key"]]["specialists"][role]
+            self.assertTrue(visit["done"])
+            self.assertEqual(records[visit["children"][0]]["agent"], role)
+            self.assertEqual(records[visit["children"][0]]["tag"], parent["tag"])
+
+    def test_missing_or_pending(self):
+        import strategy as st
+
+        p = dict(
+            checks=[dict(name="PROD_CORRELATION", result="FAIL", value=0.82, limit=0.7)]
+        )
+        for result in ("PENDING", "WARNING"):
+            self.assertEqual(
+                st.outcome(
+                    p,
+                    dict(checks=[dict(name="PROD_CORRELATION", result=result)]),
+                    "correlation",
+                ),
+                "unknown",
+            )
+        self.assertEqual(
+            st.outcome(
+                p,
+                dict(checks=[dict(name="PROD_CORRELATION", result="FAIL", limit=0.7)]),
+                "correlation",
+            ),
+            "unknown",
+        )
+
+    def test_learning(self):
+        import strategy as st
+
+        p = self.idea()
+        p.update(
+            status="REPAIR",
+            state="Checked",
+            checks=[
+                dict(name="PROD_CORRELATION", result="FAIL", limit=0.7, value=0.83)
+            ],
+        )
+        self.db.save(p)
+        for expr, val in [
+            ("ts_mean(x0,10)", 0.76),
+            ("ts_rank(x0,20)", 0.91),
+            ("ts_mean(x0,35)", 0.80),
+        ]:
+            c = self.idea(expr)
+            c.update(
+                status="REPAIR",
+                state="Checked",
+                parent=p["key"][:16],
+                checks=[
+                    dict(name="PROD_CORRELATION", result="FAIL", limit=0.7, value=val)
+                ],
+            )
+            self.db.save(c)
+        records = st.history(self.db, p["tag"])
+        stats = st.evidence(records, "correlation")
+        self.assertEqual(stats["expression"]["better"], 2)
+        self.assertEqual(stats["expression"]["worse"], 1)
+        self.assertGreater(stats["expression"]["score"], 0)
+        self.assertEqual(st.evidence(records, "robust"), {})
+        self.assertEqual(st.history(self.db, "TOP2000U-D0"), {})
+
+    def test_specialist_reopen(self):
+        import strategy as st
+
+        a = self.idea()
+        a.update(
+            status="REPAIR",
+            state="Checked",
+            checks=[dict(name="PROD_CORRELATION", result="FAIL")],
+        )
+        child = self.idea("-rank(x0)")
+        child.update(state="Rejected")
+        st.remember_specialist(a, "correlation", dict(action="REPAIR"), [child["key"]])
+        self.db.save(a)
+        self.db.save(child)
+        st.reopen_rejected(self.db)
+        self.assertFalse(self.db.rows()[a["key"]]["specialists"]["correlation"]["done"])
+
+    def test_discovery(self):
+        import strategy as st
+
+        c = Mock()
+        c.ask.return_value = json.dumps(
+            dict(
+                reviews=[],
+                ideas=[
+                    dict(
+                        expression=x,
+                        neutralization="INDUSTRY",
+                        parent="",
+                        description="new",
+                    )
+                    for x in ("ts_mean(x0,20)", "ts_mean(x0,60)", "rank(x0)")
+                ],
+            )
+        )
+        self.assertEqual(
+            research_round(c, self.db, self.s, self.ops, "", "discovery"), 2
+        )
+        self.assertEqual(c.ask.call_args.args[0], "sonnet")
+        self.assertEqual(st.ROLES.count("discovery") / len(st.ROLES), 0.25)
+        self.assertTrue(
+            all(
+                r["agent"] == "discovery" and not r["parent"]
+                for r in self.db.rows().values()
+            )
+        )
+
+    def test_specialist_priority(self):
+        import strategy as st
+
+        for d in (11, 12, 13):
+            p = self.idea(f"ts_mean(x0,{d})")
+            p.update(
+                status="REPAIR",
+                state="Checked",
+                decision="KEEP",
+                checks=[
+                    dict(
+                        name="PROD_CORRELATION",
+                        result="FAIL",
+                        value=0.7 + 0.01 * d,
+                        limit=0.7,
+                    )
+                ],
+            )
+            self.db.save(p)
+        self.assertEqual(
+            st.eligible(self.db, "correlation", self.cats)[0]["payload"]["regular"],
+            "ts_mean(x0,11)",
+        )
+
+    def test_general_bypasses_specialist_backlog(self):
+        from research import feedback
+
+        for i in range(10):
+            r = self.idea(f"ts_mean(x0,{i + 3})")
+            r.update(
+                state="Checked",
+                status="REPAIR",
+                checks=[dict(name="PROD_CORRELATION", result="FAIL")],
+            )
+            self.db.save(r)
+        r = self.idea()
+        r.update(
+            state="Checked",
+            status="REPAIR",
+            checks=[dict(name="LOW_SHARPE", result="FAIL")],
+        )
+        self.db.save(r)
+        self.assertEqual(
+            [a["key"] for a in feedback(self.db, self.cats, True)], [r["key"]]
+        )
+
     def test_outage(self):
         with patch.object(Claude, "request", side_effect=RuntimeError):
             with self.assertRaises(RuntimeError):
